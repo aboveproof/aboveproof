@@ -16,6 +16,6 @@ aboveproof@github
 <!--END_SECTION:stats-->
 
 <p align="center">
-  <img src="https://github-stats-extended.vercel.app/api?username=aboveproof&rank_icon=percentile&hide_title=true&show_icons=true&include_all_commits=true&theme=dark_github" alt="GitHub statistics" height="170" />
+  <img src="https://github-stats-extended.vercel.app/api?username=aboveproof&rank_icon=percentile&custom_title=My%20GitHub%20Stats&show_icons=true&include_all_commits=true&theme=dark_github" alt="GitHub statistics" height="170" />
   <img src="https://github-stats-extended.vercel.app/api/top-langs?username=aboveproof&layout=compact&langs_count=20&theme=dark_github" alt="Most used languages" height="170" />
 </p>
