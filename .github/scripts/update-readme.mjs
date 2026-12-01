@@ -8,6 +8,7 @@ const execFileAsync = promisify(execFile);
 
 const USERNAME = process.env.GITHUB_USER || "aboveproof";
 const TOKEN = process.env.METRICS_TOKEN || process.env.GITHUB_TOKEN || "";
+const TIMEZONE = process.env.STATS_TIMEZONE || "America/New_York";
 
 const headers = {
   "User-Agent": "aboveproof-readme-updater",
@@ -98,6 +99,123 @@ async function gh(path) {
   return res.json();
 }
 
+async function fetchContributionCalendar() {
+  if (!TOKEN) return null;
+  const query = `
+    query($login: String!) {
+      user(login: $login) {
+        contributionsCollection {
+          contributionCalendar {
+            weeks {
+              contributionDays {
+                date
+                contributionCount
+              }
+            }
+          }
+        }
+      }
+    }
+  `;
+  try {
+    const res = await fetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ query, variables: { login: USERNAME } }),
+    });
+    if (!res.ok) return null;
+    const json = await res.json();
+    const weeks = json?.data?.user?.contributionsCollection?.contributionCalendar?.weeks;
+    if (!Array.isArray(weeks)) return null;
+    return weeks.flatMap((w) => w.contributionDays || []);
+  } catch {
+    return null;
+  }
+}
+
+function computeStreaksAndSparkline(days) {
+  if (!Array.isArray(days) || days.length === 0) return null;
+
+  let longest = 0;
+  let run = 0;
+  for (const d of days) {
+    if (d.contributionCount > 0) {
+      run++;
+      if (run > longest) longest = run;
+    } else {
+      run = 0;
+    }
+  }
+
+  let current = 0;
+  let i = days.length - 1;
+  if (i >= 0 && days[i].contributionCount === 0) i--;
+  while (i >= 0 && days[i].contributionCount > 0) {
+    current++;
+    i--;
+  }
+
+  const last30 = days.slice(-30);
+  const max = Math.max(...last30.map((d) => d.contributionCount), 1);
+  const blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+  const sparkline = last30
+    .map((d) => {
+      if (d.contributionCount === 0) return "·";
+      const idx = Math.min(blocks.length - 1, Math.floor((d.contributionCount / max) * (blocks.length - 1)));
+      return blocks[idx];
+    })
+    .join("");
+
+  const total30 = last30.reduce((sum, d) => sum + d.contributionCount, 0);
+  return { current, longest, sparkline, total30 };
+}
+
+function formatHour(h) {
+  const mod = ((h % 24) + 24) % 24;
+  if (mod === 0) return "12am";
+  if (mod < 12) return `${mod}am`;
+  if (mod === 12) return "12pm";
+  return `${mod - 12}pm`;
+}
+
+function computePeakHours(timestamps) {
+  if (!timestamps.length) return null;
+  const buckets = new Array(24).fill(0);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: TIMEZONE,
+    hour: "numeric",
+    hour12: false,
+  });
+
+  for (const ts of timestamps) {
+    const dt = new Date(ts);
+    if (Number.isNaN(dt.getTime())) continue;
+    const h = Number(fmt.format(dt)) % 24;
+    if (h >= 0 && h < 24) buckets[h]++;
+  }
+
+  let bestStart = 0;
+  let bestSum = -1;
+  for (let start = 0; start < 24; start++) {
+    const sum =
+      buckets[start] +
+      buckets[(start + 1) % 24] +
+      buckets[(start + 2) % 24] +
+      buckets[(start + 3) % 24];
+    if (sum > bestSum) {
+      bestSum = sum;
+      bestStart = start;
+    }
+  }
+
+  if (bestSum <= 0) return null;
+  const tzShort =
+    new Intl.DateTimeFormat("en-US", { timeZone: TIMEZONE, timeZoneName: "short" })
+      .formatToParts(new Date())
+      .find((p) => p.type === "timeZoneName")?.value || "";
+  return `${formatHour(bestStart)} - ${formatHour(bestStart + 4)}${tzShort ? ` ${tzShort}` : ""}`;
+}
+
 async function fetchAllRepos() {
   const all = [];
   let useAuthEndpoint = Boolean(TOKEN);
@@ -170,26 +288,40 @@ function countDirLines(dir) {
   return total;
 }
 
-async function countRepoLines(repo, workRoot) {
-  if (!repo.size) return 0;
+async function analyzeRepo(repo, workRoot) {
+  if (!repo.size) return { lines: 0, commitDates: [] };
 
   const targetDir = join(workRoot, repo.name);
+  const depth = repo.fork ? "1" : "30";
   const args = [];
   if (TOKEN) {
     const basic = Buffer.from(`x-access-token:${TOKEN}`).toString("base64");
     args.push("-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`);
   }
-  args.push("clone", "--depth", "1", "--quiet", repo.clone_url, targetDir);
+  args.push("clone", "--depth", depth, "--quiet", repo.clone_url, targetDir);
 
   try {
     await execFileAsync("git", args, {
       timeout: 60_000,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     });
-    return countDirLines(targetDir);
+    const lines = countDirLines(targetDir);
+
+    let commitDates = [];
+    if (!repo.fork && repo.name.toLowerCase() !== USERNAME.toLowerCase()) {
+      try {
+        const { stdout } = await execFileAsync("git", ["-C", targetDir, "log", "--format=%aI", "-n", "30"], {
+          timeout: 10_000,
+        });
+        commitDates = stdout.split(/\r?\n/).filter(Boolean);
+      } catch {
+        // ignore log errors
+      }
+    }
+    return { lines, commitDates };
   } catch (err) {
     console.warn(`Skipped ${repo.private ? "(private repo)" : repo.name}: ${err.message}`);
-    return 0;
+    return { lines: 0, commitDates: [] };
   } finally {
     rmSync(targetDir, { recursive: true, force: true });
   }
@@ -213,10 +345,11 @@ function fmtNum(n) {
 }
 
 async function main() {
-  const [user, ownRepos, events] = await Promise.all([
+  const [user, ownRepos, events, calendarDays] = await Promise.all([
     gh(`/users/${USERNAME}`),
     fetchAllRepos(),
     gh(`/users/${USERNAME}/events/public?per_page=100`),
+    fetchContributionCalendar(),
   ]);
 
   const publicRepos = ownRepos.filter((r) => !r.private);
@@ -226,12 +359,14 @@ async function main() {
   const workRoot = mkdtempSync(join(tmpdir(), "aboveproof-loc-"));
   let publicLines = 0;
   let privateLines = 0;
+  const commitDates = [];
 
   try {
-    const counts = await mapWithConcurrency(ownRepos, 4, (repo) => countRepoLines(repo, workRoot));
+    const results = await mapWithConcurrency(ownRepos, 4, (repo) => analyzeRepo(repo, workRoot));
     for (let i = 0; i < ownRepos.length; i++) {
-      if (ownRepos[i].private) privateLines += counts[i];
-      else publicLines += counts[i];
+      if (ownRepos[i].private) privateLines += results[i].lines;
+      else publicLines += results[i].lines;
+      commitDates.push(...results[i].commitDates);
     }
   } finally {
     rmSync(workRoot, { recursive: true, force: true });
@@ -268,6 +403,9 @@ async function main() {
     ...(recentCommits > 0 ? [`${recentCommits} recent commits`] : []),
   ];
 
+  const streakInfo = computeStreaksAndSparkline(calendarDays);
+  const peakHours = computePeakHours(commitDates);
+
   const lines = [
     "```text",
     `${USERNAME}@github`,
@@ -275,6 +413,13 @@ async function main() {
     `  repos          ${reposSummary}`,
     `  lines of code  ${locSummary}`,
     `  activity       ${statsParts.join("  ·  ")}`,
+    ...(streakInfo
+      ? [
+          `  streak         ${streakInfo.current} ${streakInfo.current === 1 ? "day" : "days"} (longest: ${streakInfo.longest} days)`,
+          `  last 30 days   ${streakInfo.sparkline}  (${streakInfo.total30})`,
+        ]
+      : []),
+    ...(peakHours ? [`  peak hours     ${peakHours}`] : []),
     ...(latestPublicRepo
       ? [`  latest push    ${latestPublicRepo.name} (${latestPublicRepo.language || "misc"})`]
       : []),
