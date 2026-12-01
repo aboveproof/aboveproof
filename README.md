@@ -2,7 +2,7 @@
 
 <h1 align="left"><img src="./assets/avatar.gif" alt="aboveproof" width="38" align="absmiddle" />&nbsp; I make things and wonder about the universe.</h1>
 
-<p align="center"><em>“The universe is so vast, more vast than we could imagine, but yet somehow we are here.”</em></p>
+<p align="center"><em>“The universe is so vast, more vast than we could imagine, but yet somehow we are here. 🌠”</em></p>
 
 <!--START_SECTION:stats-->
 ```text
