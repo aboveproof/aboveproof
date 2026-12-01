@@ -25,6 +25,6 @@ aboveproof@github
 
 <p align="center">
   <a href="https://discord.com/users/1361736124858630274">
-    <img src="https://lanyard.cnrad.dev/api/1361736124858630274?bg=0d1117&borderRadius=6px&hideDiscrim=true&showDisplayName=true&idleMessage=wondering%20about%20the%20universe." alt="Discord presence" />
+    <img src="https://lanyard.cnrad.dev/api/1361736124858630274?theme=dark&bg=111214&borderRadius=8px&animated=true&animatedDecoration=true&showDisplayName=true&hideDiscrim=true&idleMessage=wondering%20about%20the%20universe." alt="Discord presence" />
   </a>
 </p>
