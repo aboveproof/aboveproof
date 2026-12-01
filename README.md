@@ -22,9 +22,3 @@ aboveproof@github
   <img src="https://github-stats-extended.vercel.app/api?username=aboveproof&rank_icon=percentile&custom_title=My%20GitHub%20Stats&show_icons=true&include_all_commits=true&theme=dark_github" alt="GitHub statistics" height="170" />
   <img src="https://github-stats-extended.vercel.app/api/top-langs?username=aboveproof&layout=compact&langs_count=20&theme=dark_github" alt="Most used languages" height="170" />
 </p>
-
-<p align="center">
-  <a href="https://discord.com/users/1361736124858630274">
-    <img src="https://lanyard.cnrad.dev/api/1361736124858630274?theme=dark&bg=111214&borderRadius=8px&animated=true&animatedDecoration=true&showDisplayName=true&hideDiscrim=true&idleMessage=wondering%20about%20the%20universe." alt="Discord presence" />
-  </a>
-</p>
