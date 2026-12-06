@@ -99,121 +99,26 @@ async function gh(path) {
   return res.json();
 }
 
-async function fetchContributionCalendar() {
-  if (!TOKEN) return null;
-  const query = `
-    query($login: String!) {
-      user(login: $login) {
-        contributionsCollection {
-          contributionCalendar {
-            weeks {
-              contributionDays {
-                date
-                contributionCount
-              }
-            }
-          }
+async function fetchUserEmails(user) {
+  const emails = new Set([
+    `${USERNAME.toLowerCase()}@users.noreply.github.com`,
+    ...(user?.id ? [`${user.id}+${USERNAME.toLowerCase()}@users.noreply.github.com`] : []),
+    ...(user?.email ? [user.email.toLowerCase()] : []),
+  ]);
+
+  if (TOKEN) {
+    try {
+      const list = await gh("/user/emails");
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (item?.email) emails.add(item.email.toLowerCase());
         }
       }
-    }
-  `;
-  try {
-    const res = await fetch("https://api.github.com/graphql", {
-      method: "POST",
-      headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ query, variables: { login: USERNAME } }),
-    });
-    if (!res.ok) return null;
-    const json = await res.json();
-    const weeks = json?.data?.user?.contributionsCollection?.contributionCalendar?.weeks;
-    if (!Array.isArray(weeks)) return null;
-    return weeks.flatMap((w) => w.contributionDays || []);
-  } catch {
-    return null;
-  }
-}
-
-function computeStreaksAndSparkline(days) {
-  if (!Array.isArray(days) || days.length === 0) return null;
-
-  let longest = 0;
-  let run = 0;
-  for (const d of days) {
-    if (d.contributionCount > 0) {
-      run++;
-      if (run > longest) longest = run;
-    } else {
-      run = 0;
+    } catch {
+      // token may not include user:email scope; author name matching still covers commits
     }
   }
-
-  let current = 0;
-  let i = days.length - 1;
-  if (i >= 0 && days[i].contributionCount === 0) i--;
-  while (i >= 0 && days[i].contributionCount > 0) {
-    current++;
-    i--;
-  }
-
-  const last30 = days.slice(-30);
-  const max = Math.max(...last30.map((d) => d.contributionCount), 1);
-  const blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
-  const sparkline = last30
-    .map((d) => {
-      if (d.contributionCount === 0) return "·";
-      const idx = Math.min(blocks.length - 1, Math.floor((d.contributionCount / max) * (blocks.length - 1)));
-      return blocks[idx];
-    })
-    .join("");
-
-  const total30 = last30.reduce((sum, d) => sum + d.contributionCount, 0);
-  return { current, longest, sparkline, total30 };
-}
-
-function formatHour(h) {
-  const mod = ((h % 24) + 24) % 24;
-  if (mod === 0) return "12am";
-  if (mod < 12) return `${mod}am`;
-  if (mod === 12) return "12pm";
-  return `${mod - 12}pm`;
-}
-
-function computePeakHours(timestamps) {
-  if (!timestamps.length) return null;
-  const buckets = new Array(24).fill(0);
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: TIMEZONE,
-    hour: "numeric",
-    hour12: false,
-  });
-
-  for (const ts of timestamps) {
-    const dt = new Date(ts);
-    if (Number.isNaN(dt.getTime())) continue;
-    const h = Number(fmt.format(dt)) % 24;
-    if (h >= 0 && h < 24) buckets[h]++;
-  }
-
-  let bestStart = 0;
-  let bestSum = -1;
-  for (let start = 0; start < 24; start++) {
-    const sum =
-      buckets[start] +
-      buckets[(start + 1) % 24] +
-      buckets[(start + 2) % 24] +
-      buckets[(start + 3) % 24];
-    if (sum > bestSum) {
-      bestSum = sum;
-      bestStart = start;
-    }
-  }
-
-  if (bestSum <= 0) return null;
-  const tzShort =
-    new Intl.DateTimeFormat("en-US", { timeZone: TIMEZONE, timeZoneName: "short" })
-      .formatToParts(new Date())
-      .find((p) => p.type === "timeZoneName")?.value || "";
-  return `${formatHour(bestStart)} - ${formatHour(bestStart + 4)}${tzShort ? ` ${tzShort}` : ""}`;
+  return emails;
 }
 
 async function fetchAllRepos() {
@@ -288,40 +193,108 @@ function countDirLines(dir) {
   return total;
 }
 
-async function analyzeRepo(repo, workRoot) {
-  if (!repo.size) return { lines: 0, commitDates: [] };
+function isBotAuthor(name, email) {
+  return (
+    name.includes("[bot]") ||
+    email.includes("[bot]") ||
+    email === "actions@github.com" ||
+    name === "github-actions" ||
+    name === "dependabot"
+  );
+}
+
+function gitAuthArgs() {
+  if (!TOKEN) return [];
+  const basic = Buffer.from(`x-access-token:${TOKEN}`).toString("base64");
+  return ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
+}
+
+async function analyzeRepo(repo, workRoot, knownNames, knownEmails) {
+  if (!repo.size) return { lines: 0, branches: 0, commits: [] };
 
   const targetDir = join(workRoot, repo.name);
-  const depth = repo.fork ? "1" : "30";
-  const args = [];
-  if (TOKEN) {
-    const basic = Buffer.from(`x-access-token:${TOKEN}`).toString("base64");
-    args.push("-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`);
-  }
-  args.push("clone", "--depth", depth, "--quiet", repo.clone_url, targetDir);
+  const auth = gitAuthArgs();
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
 
   try {
-    await execFileAsync("git", args, {
-      timeout: 60_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-    });
+    // 1. Shallow clone default branch for fast, exact LOC count
+    await execFileAsync(
+      "git",
+      [...auth, "clone", "--depth", "1", "--quiet", repo.clone_url, targetDir],
+      { timeout: 60_000, env }
+    );
     const lines = countDirLines(targetDir);
 
-    let commitDates = [];
-    if (!repo.fork && repo.name.toLowerCase() !== USERNAME.toLowerCase()) {
+    // 2. Fetch commit metadata across ALL branches (tree:0 skips blobs & trees so even large forks stay fast)
+    try {
+      await execFileAsync(
+        "git",
+        ["-C", targetDir, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"],
+        { timeout: 10_000, env }
+      );
+      await execFileAsync(
+        "git",
+        [...auth, "-C", targetDir, "fetch", "--quiet", "--no-tags", "--unshallow", "--filter=tree:0", "origin"],
+        { timeout: 60_000, env }
+      );
+    } catch {
+      // Fallback if repo was not shallow or partial clone was rejected
       try {
-        const { stdout } = await execFileAsync("git", ["-C", targetDir, "log", "--format=%aI", "-n", "30"], {
-          timeout: 10_000,
-        });
-        commitDates = stdout.split(/\r?\n/).filter(Boolean);
+        await execFileAsync(
+          "git",
+          [...auth, "-C", targetDir, "fetch", "--quiet", "--no-tags", "--filter=tree:0", "origin"],
+          { timeout: 60_000, env }
+        );
       } catch {
-        // ignore log errors
+        // Proceed with whatever history is available locally
       }
     }
-    return { lines, commitDates };
+
+    // 3. Count remote branches
+    let branches = 1;
+    try {
+      const { stdout: refOut } = await execFileAsync(
+        "git",
+        ["-C", targetDir, "for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"],
+        { timeout: 10_000, env }
+      );
+      const list = refOut
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && s !== "origin/HEAD");
+      if (list.length > 0) branches = list.length;
+    } catch {
+      branches = 1;
+    }
+
+    // 4. Collect all commits authored by the user across all branches
+    const commits = [];
+    try {
+      const { stdout: logOut } = await execFileAsync(
+        "git",
+        ["-C", targetDir, "log", "--all", "--format=%H|%aI|%an|%ae"],
+        { timeout: 20_000, maxBuffer: 64 * 1024 * 1024, env }
+      );
+      for (const line of logOut.split(/\r?\n/)) {
+        if (!line) continue;
+        const parts = line.split("|");
+        if (parts.length < 4) continue;
+        const [sha, dateIso, rawName, rawEmail] = parts;
+        const name = rawName.trim().toLowerCase();
+        const email = rawEmail.trim().toLowerCase();
+        if (isBotAuthor(name, email)) continue;
+        if (knownEmails.has(email) || knownNames.has(name)) {
+          commits.push({ sha, dateIso });
+        }
+      }
+    } catch {
+      // ignore log errors
+    }
+
+    return { lines, branches, commits };
   } catch (err) {
     console.warn(`Skipped ${repo.private ? "(private repo)" : repo.name}: ${err.message}`);
-    return { lines: 0, commitDates: [] };
+    return { lines: 0, branches: 0, commits: [] };
   } finally {
     rmSync(targetDir, { recursive: true, force: true });
   }
@@ -340,16 +313,133 @@ async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
+function toLocalDateKey(dt) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(dt);
+  const y = parts.find((p) => p.type === "year")?.value;
+  const m = parts.find((p) => p.type === "month")?.value;
+  const d = parts.find((p) => p.type === "day")?.value;
+  return `${y}-${m}-${d}`;
+}
+
+function computeStreaksAndSparkline(commitDates) {
+  const countsByDay = new Map();
+  for (const iso of commitDates) {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) continue;
+    const key = toLocalDateKey(dt);
+    countsByDay.set(key, (countsByDay.get(key) || 0) + 1);
+  }
+
+  // Build ordered list of last 365 days in local timezone
+  const today = new Date();
+  const days365 = [];
+  for (let offset = 364; offset >= 0; offset--) {
+    const d = new Date(today.getTime() - offset * 24 * 60 * 60 * 1000);
+    const key = toLocalDateKey(d);
+    if (days365.length === 0 || days365[days365.length - 1].key !== key) {
+      days365.push({ key, count: countsByDay.get(key) || 0 });
+    }
+  }
+
+  let longest = 0;
+  let run = 0;
+  for (const d of days365) {
+    if (d.count > 0) {
+      run++;
+      if (run > longest) longest = run;
+    } else {
+      run = 0;
+    }
+  }
+
+  let current = 0;
+  let i = days365.length - 1;
+  if (i >= 0 && days365[i].count === 0) i--;
+  while (i >= 0 && days365[i].count > 0) {
+    current++;
+    i--;
+  }
+
+  const last30 = days365.slice(-30);
+  const max = Math.max(...last30.map((d) => d.count), 1);
+  const blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+  const sparkline = last30
+    .map((d) => {
+      if (d.count === 0) return "·";
+      const idx = Math.min(blocks.length - 1, Math.floor((d.count / max) * (blocks.length - 1)));
+      return blocks[idx];
+    })
+    .join("");
+
+  const total30 = last30.reduce((sum, d) => sum + d.count, 0);
+  return { current, longest, sparkline, total30 };
+}
+
+function formatHour(h) {
+  const mod = ((h % 24) + 24) % 24;
+  if (mod === 0) return "12am";
+  if (mod < 12) return `${mod}am`;
+  if (mod === 12) return "12pm";
+  return `${mod - 12}pm`;
+}
+
+function computePeakHours(timestamps) {
+  if (!timestamps.length) return null;
+  const buckets = new Array(24).fill(0);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: TIMEZONE,
+    hour: "numeric",
+    hour12: false,
+  });
+
+  for (const ts of timestamps) {
+    const dt = new Date(ts);
+    if (Number.isNaN(dt.getTime())) continue;
+    const h = Number(fmt.format(dt)) % 24;
+    if (h >= 0 && h < 24) buckets[h]++;
+  }
+
+  let bestStart = 0;
+  let bestSum = -1;
+  for (let start = 0; start < 24; start++) {
+    const sum =
+      buckets[start] +
+      buckets[(start + 1) % 24] +
+      buckets[(start + 2) % 24] +
+      buckets[(start + 3) % 24];
+    if (sum > bestSum) {
+      bestSum = sum;
+      bestStart = start;
+    }
+  }
+
+  if (bestSum <= 0) return null;
+  const tzShort =
+    new Intl.DateTimeFormat("en-US", { timeZone: TIMEZONE, timeZoneName: "short" })
+      .formatToParts(new Date())
+      .find((p) => p.type === "timeZoneName")?.value || "";
+  return `${formatHour(bestStart)} - ${formatHour(bestStart + 4)}${tzShort ? ` ${tzShort}` : ""}`;
+}
+
 function fmtNum(n) {
   return n.toLocaleString("en-US");
 }
 
 async function main() {
-  const [user, ownRepos, events, calendarDays] = await Promise.all([
+  const [user, ownRepos] = await Promise.all([
     gh(`/users/${USERNAME}`),
     fetchAllRepos(),
-    gh(`/users/${USERNAME}/events/public?per_page=100`),
-    fetchContributionCalendar(),
+  ]);
+
+  const knownEmails = await fetchUserEmails(user);
+  const knownNames = new Set([
+    USERNAME.toLowerCase(),
+    ...(user?.name ? [user.name.toLowerCase()] : []),
   ]);
 
   const publicRepos = ownRepos.filter((r) => !r.private);
@@ -359,29 +449,30 @@ async function main() {
   const workRoot = mkdtempSync(join(tmpdir(), "aboveproof-loc-"));
   let publicLines = 0;
   let privateLines = 0;
-  const commitDates = [];
+  let totalBranches = 0;
+  const seenCommits = new Map(); // sha -> dateIso
 
   try {
-    const results = await mapWithConcurrency(ownRepos, 4, (repo) => analyzeRepo(repo, workRoot));
+    const results = await mapWithConcurrency(ownRepos, 4, (repo) =>
+      analyzeRepo(repo, workRoot, knownNames, knownEmails)
+    );
     for (let i = 0; i < ownRepos.length; i++) {
       if (ownRepos[i].private) privateLines += results[i].lines;
       else publicLines += results[i].lines;
-      commitDates.push(...results[i].commitDates);
+      totalBranches += results[i].branches;
+      for (const c of results[i].commits) {
+        if (!seenCommits.has(c.sha)) {
+          seenCommits.set(c.sha, c.dateIso);
+        }
+      }
     }
   } finally {
     rmSync(workRoot, { recursive: true, force: true });
   }
 
   const totalLines = publicLines + privateLines;
-
-  const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-  const recentPushes = events.filter(
-    (e) => e.type === "PushEvent" && new Date(e.created_at).getTime() >= cutoff
-  );
-  const recentCommits = recentPushes.reduce(
-    (sum, e) => sum + (e.payload?.size ?? e.payload?.commits?.length ?? 1),
-    0
-  );
+  const commitDates = [...seenCommits.values()];
+  const totalCommits = seenCommits.size;
 
   const latestPublicRepo = publicRepos.find(
     (r) => r.name.toLowerCase() !== USERNAME.toLowerCase()
@@ -389,21 +480,15 @@ async function main() {
 
   const reposSummary =
     privateRepos.length > 0
-      ? `${ownRepos.length} total (${publicRepos.length} public, ${privateRepos.length} private)`
-      : `${publicRepos.length} public`;
+      ? `${ownRepos.length} total (${publicRepos.length} public, ${privateRepos.length} private) · ${totalBranches} branches`
+      : `${publicRepos.length} public · ${totalBranches} branches`;
 
   const locSummary =
     privateLines > 0
       ? `${fmtNum(totalLines)} (${fmtNum(publicLines)} public, ${fmtNum(privateLines)} private)`
       : `${fmtNum(totalLines)}`;
 
-  const statsParts = [
-    `${totalStars} stars`,
-    `${user.followers} followers`,
-    ...(recentCommits > 0 ? [`${recentCommits} recent commits`] : []),
-  ];
-
-  const streakInfo = computeStreaksAndSparkline(calendarDays);
+  const streakInfo = computeStreaksAndSparkline(commitDates);
   const peakHours = computePeakHours(commitDates);
 
   const lines = [
@@ -412,13 +497,10 @@ async function main() {
     `${"─".repeat(60)}`,
     `  repos          ${reposSummary}`,
     `  lines of code  ${locSummary}`,
-    `  activity       ${statsParts.join("  ·  ")}`,
-    ...(streakInfo
-      ? [
-          `  streak         ${streakInfo.current} ${streakInfo.current === 1 ? "day" : "days"} (longest: ${streakInfo.longest} days)`,
-          `  last 30 days   ${streakInfo.sparkline}  (${streakInfo.total30})`,
-        ]
-      : []),
+    `  commits        ${fmtNum(totalCommits)} total · ${fmtNum(streakInfo.total30)} in last 30d`,
+    `  activity       ${totalStars} stars  ·  ${user.followers} followers`,
+    `  streak         ${streakInfo.current} ${streakInfo.current === 1 ? "day" : "days"} (longest: ${streakInfo.longest} days)`,
+    `  last 30 days   ${streakInfo.sparkline}  (${streakInfo.total30})`,
     ...(peakHours ? [`  peak hours     ${peakHours}`] : []),
     ...(latestPublicRepo
       ? [`  latest push    ${latestPublicRepo.name} (${latestPublicRepo.language || "misc"})`]
@@ -447,7 +529,9 @@ async function main() {
 
   if (updated !== readme) {
     writeFileSync(readmePath, updated, "utf8");
-    console.log(`Updated README.md (${fmtNum(totalLines)} lines across ${ownRepos.length} repos).`);
+    console.log(
+      `Updated README.md (${fmtNum(totalLines)} lines, ${fmtNum(totalCommits)} commits across ${ownRepos.length} repos / ${totalBranches} branches).`
+    );
   } else {
     console.log("README.md stats block already up to date.");
   }
