@@ -25,5 +25,5 @@ aboveproof@github
 </p>
 
 <p align="center">
-  <sub><a href="https://wkcp.lol">wkcp.lol</a></sub>
+  <sub><a href="https://wkcp.wtf">wkcp.wtf</a></sub>
 </p>
