@@ -7,14 +7,17 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const USERNAME = process.env.GITHUB_USER || "aboveproof";
-const TOKEN = process.env.METRICS_TOKEN || process.env.GITHUB_TOKEN || "";
+let activeToken = process.env.METRICS_TOKEN || process.env.GITHUB_TOKEN || "";
+const FALLBACK_TOKEN = process.env.GITHUB_TOKEN || "";
 const TIMEZONE = process.env.STATS_TIMEZONE || "America/New_York";
 
-const headers = {
-  "User-Agent": "aboveproof-readme-updater",
-  Accept: "application/vnd.github+json",
-  ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}),
-};
+function apiHeaders(token = activeToken) {
+  return {
+    "User-Agent": "aboveproof-readme-updater",
+    Accept: "application/vnd.github+json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -92,7 +95,12 @@ const CODE_EXTS = new Set([
 ]);
 
 async function gh(path) {
-  const res = await fetch(`https://api.github.com${path}`, { headers });
+  let res = await fetch(`https://api.github.com${path}`, { headers: apiHeaders() });
+  if (res.status === 401 && activeToken && activeToken !== FALLBACK_TOKEN) {
+    console.warn("METRICS_TOKEN returned 401; falling back to GITHUB_TOKEN (public repos only).");
+    activeToken = FALLBACK_TOKEN;
+    res = await fetch(`https://api.github.com${path}`, { headers: apiHeaders() });
+  }
   if (!res.ok) {
     throw new Error(`GitHub API ${path} failed: ${res.status} ${res.statusText}`);
   }
@@ -106,7 +114,7 @@ async function fetchUserEmails(user) {
     ...(user?.email ? [user.email.toLowerCase()] : []),
   ]);
 
-  if (TOKEN) {
+  if (activeToken) {
     try {
       const list = await gh("/user/emails");
       if (Array.isArray(list)) {
@@ -123,7 +131,7 @@ async function fetchUserEmails(user) {
 
 async function fetchAllRepos() {
   const all = [];
-  let useAuthEndpoint = Boolean(TOKEN);
+  let useAuthEndpoint = Boolean(activeToken);
 
   for (let page = 1; page <= 10; page++) {
     let batch;
@@ -204,8 +212,8 @@ function isBotAuthor(name, email) {
 }
 
 function gitAuthArgs() {
-  if (!TOKEN) return [];
-  const basic = Buffer.from(`x-access-token:${TOKEN}`).toString("base64");
+  if (!activeToken) return [];
+  const basic = Buffer.from(`x-access-token:${activeToken}`).toString("base64");
   return ["-c", `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basic}`];
 }
 
