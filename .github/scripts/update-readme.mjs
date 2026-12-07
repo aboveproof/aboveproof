@@ -7,8 +7,8 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 const USERNAME = process.env.GITHUB_USER || "aboveproof";
-let activeToken = process.env.METRICS_TOKEN || process.env.GITHUB_TOKEN || "";
-const FALLBACK_TOKEN = process.env.GITHUB_TOKEN || "";
+let activeToken = (process.env.METRICS_TOKEN || process.env.GITHUB_TOKEN || "").trim();
+const FALLBACK_TOKEN = (process.env.GITHUB_TOKEN || "").trim();
 const TIMEZONE = process.env.STATS_TIMEZONE || "America/New_York";
 
 function apiHeaders(token = activeToken) {
@@ -96,8 +96,8 @@ const CODE_EXTS = new Set([
 
 async function gh(path) {
   let res = await fetch(`https://api.github.com${path}`, { headers: apiHeaders() });
-  if (res.status === 401 && activeToken && activeToken !== FALLBACK_TOKEN) {
-    console.warn("METRICS_TOKEN returned 401; falling back to GITHUB_TOKEN (public repos only).");
+  if ((res.status === 401 || res.status === 403) && activeToken && activeToken !== FALLBACK_TOKEN) {
+    console.warn(`METRICS_TOKEN returned ${res.status}; falling back to GITHUB_TOKEN (public repos only).`);
     activeToken = FALLBACK_TOKEN;
     res = await fetch(`https://api.github.com${path}`, { headers: apiHeaders() });
   }
