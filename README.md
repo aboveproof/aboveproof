@@ -8,14 +8,14 @@
 ```text
 aboveproof@github
 ────────────────────────────────────────────────────────────
-  repos          25 total (19 public, 6 private) · 71 branches
+  repos          25 total (19 public, 6 private) · 72 branches
   lines of code  452,862 (345,193 public, 107,669 private)
   commits        671 total · 209 in last 30d
   activity       66 stars  ·  3 followers
   streak         3 days (longest: 29 days)
   last 30 days   ▃▄▁▆▅▂▁▁▃▂▂▁▇▅·▂▆·▂▅▃█▄▇▁·▁▃▂·  (209)
   peak hours     12am - 4am EST
-  latest push    zipline (TypeScript)
+  latest push    nighty-docs-mcp (TypeScript)
 ```
 <!--END_SECTION:stats-->
 
