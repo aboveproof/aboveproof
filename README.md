@@ -9,11 +9,11 @@
 aboveproof@github
 ────────────────────────────────────────────────────────────
   repos          25 total (19 public, 6 private) · 72 branches
-  lines of code  452,862 (345,193 public, 107,669 private)
-  commits        671 total · 203 in last 30d
-  activity       67 stars  ·  3 followers
-  streak         0 days (longest: 29 days)
-  last 30 days   ▄▁▆▅▂▁▁▃▂▂▁▇▅·▂▆·▂▅▃█▄▇▁·▁▃▂··  (203)
+  lines of code  453,600 (345,193 public, 108,407 private)
+  commits        682 total · 203 in last 30d
+  activity       68 stars  ·  3 followers
+  streak         1 day (longest: 29 days)
+  last 30 days   ▁▆▅▂▁▁▃▂▂▁▇▅·▂▆·▂▅▃█▄▇▁·▁▃▂··▄  (203)
   peak hours     12am - 4am EST
   latest push    nighty-docs-mcp (TypeScript)
 ```
