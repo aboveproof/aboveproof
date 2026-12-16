@@ -551,12 +551,8 @@ async function main() {
       analyzeRepo(repo, workRoot, knownNames, knownEmails)
     );
     for (let i = 0; i < ownRepos.length; i++) {
-      // Count LOC on non-fork repos so upstream fork code doesn't skew your own line count,
-      // while still counting every commit & branch you authored on forks and private repos.
-      if (!ownRepos[i].fork) {
-        if (ownRepos[i].private) privateLines += results[i].lines;
-        else publicLines += results[i].lines;
-      }
+      if (ownRepos[i].private) privateLines += results[i].lines;
+      else publicLines += results[i].lines;
       totalBranches += results[i].branches;
       for (const c of results[i].commits) {
         if (!seenCommits.has(c.sha)) {
@@ -576,10 +572,12 @@ async function main() {
     (r) => r.name.toLowerCase() !== USERNAME.toLowerCase()
   );
   const latestAnyRepo = nonProfileRepos[0] || null;
+  const latestTags = [];
+  if (latestAnyRepo?.private) latestTags.push("private");
+  if (latestAnyRepo?.fork) latestTags.push("fork");
+  const latestTagStr = latestTags.length ? ` [${latestTags.join(", ")}]` : "";
   const latestPushLabel = latestAnyRepo
-    ? latestAnyRepo.private
-      ? `private repo (${latestAnyRepo.language || "misc"})`
-      : `${latestAnyRepo.name}${latestAnyRepo.fork ? " [fork]" : ""} (${latestAnyRepo.language || "misc"})`
+    ? `${latestAnyRepo.name}${latestTagStr} (${latestAnyRepo.language || "misc"})`
     : null;
 
   const repoParts = [`${publicRepos.length} public`];
@@ -641,6 +639,12 @@ async function main() {
     throw new Error("Could not find START_SECTION:stats / END_SECTION:stats markers in README.md");
   }
 
+  const stripUpdatedLine = (text) =>
+    text.replace(/^\s*updated\s+.*$/gm, "").trim();
+
+  const existingSection = readme.slice(startIdx + startTag.length, endIdx);
+  const statsChanged = stripUpdatedLine(existingSection) !== stripUpdatedLine(block);
+
   const updated =
     readme.slice(0, startIdx + startTag.length) +
     "\n" +
@@ -648,13 +652,13 @@ async function main() {
     "\n" +
     readme.slice(endIdx);
 
-  if (updated !== readme) {
+  if (statsChanged && updated !== readme) {
     writeFileSync(readmePath, updated, "utf8");
     console.log(
       `Updated README.md (${fmtNum(totalLines)} lines, ${fmtNum(totalCommits)} commits across ${ownRepos.length} repos / ${totalBranches} branches).`
     );
   } else {
-    console.log("README.md stats block already up to date.");
+    console.log("README.md stats unchanged; skipping commit.");
   }
 }
 
