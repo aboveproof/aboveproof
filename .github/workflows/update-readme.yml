@@ -2,8 +2,10 @@ name: Update README Stats
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
+  repository_dispatch:
+    types: [update-stats]
   push:
     branches:
       - main
@@ -11,6 +13,10 @@ on:
     paths:
       - ".github/scripts/update-readme.mjs"
       - ".github/workflows/update-readme.yml"
+
+concurrency:
+  group: update-readme-stats
+  cancel-in-progress: true
 
 jobs:
   update:

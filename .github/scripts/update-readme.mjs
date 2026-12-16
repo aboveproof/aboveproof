@@ -129,6 +129,82 @@ async function fetchUserEmails(user) {
   return emails;
 }
 
+async function ghGraphQL(query, variables = {}) {
+  if (!activeToken) return null;
+  let res = await fetch("https://api.github.com/graphql", {
+    method: "POST",
+    headers: { ...apiHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ query, variables }),
+  });
+  if ((res.status === 401 || res.status === 403) && activeToken !== FALLBACK_TOKEN && FALLBACK_TOKEN) {
+    activeToken = FALLBACK_TOKEN;
+    res = await fetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: { ...apiHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ query, variables }),
+    });
+  }
+  if (!res.ok) return null;
+  const json = await res.json();
+  if (json.errors?.length) {
+    console.warn("GraphQL warnings:", json.errors.map((e) => e.message).join("; "));
+  }
+  return json.data || null;
+}
+
+async function fetchPrAndIssueStats() {
+  // Prefer GraphQL (counts both public AND private PRs, merged PRs, open PRs, issues, and reviews)
+  const gql = `
+    query($login: String!) {
+      user(login: $login) {
+        pullRequests { totalCount }
+        mergedPRs: pullRequests(states: MERGED) { totalCount }
+        openPRs: pullRequests(states: OPEN) { totalCount }
+        issues { totalCount }
+        contributionsCollection {
+          totalPullRequestContributions
+          totalPullRequestReviewContributions
+          restrictedContributionsCount
+        }
+      }
+    }
+  `;
+  try {
+    const data = await ghGraphQL(gql, { login: USERNAME });
+    const u = data?.user;
+    if (u) {
+      return {
+        prsTotal: u.pullRequests?.totalCount || 0,
+        prsMerged: u.mergedPRs?.totalCount || 0,
+        prsOpen: u.openPRs?.totalCount || 0,
+        issuesTotal: u.issues?.totalCount || 0,
+        reviewsTotal: u.contributionsCollection?.totalPullRequestReviewContributions || 0,
+      };
+    }
+  } catch (err) {
+    console.warn("GraphQL PR/issue query failed, falling back to REST search:", err.message);
+  }
+
+  // REST fallback
+  try {
+    const [allPrs, mergedPrs, openPrs, allIssues] = await Promise.all([
+      gh(`/search/issues?q=type:pr+author:${encodeURIComponent(USERNAME)}&per_page=1`),
+      gh(`/search/issues?q=type:pr+is:merged+author:${encodeURIComponent(USERNAME)}&per_page=1`),
+      gh(`/search/issues?q=type:pr+is:open+author:${encodeURIComponent(USERNAME)}&per_page=1`),
+      gh(`/search/issues?q=type:issue+author:${encodeURIComponent(USERNAME)}&per_page=1`),
+    ]);
+    return {
+      prsTotal: allPrs?.total_count || 0,
+      prsMerged: mergedPrs?.total_count || 0,
+      prsOpen: openPrs?.total_count || 0,
+      issuesTotal: allIssues?.total_count || 0,
+      reviewsTotal: 0,
+    };
+  } catch {
+    return { prsTotal: 0, prsMerged: 0, prsOpen: 0, issuesTotal: 0, reviewsTotal: 0 };
+  }
+}
+
 async function fetchAllRepos() {
   const all = [];
   let useAuthEndpoint = Boolean(activeToken);
@@ -138,7 +214,7 @@ async function fetchAllRepos() {
     if (useAuthEndpoint) {
       try {
         batch = await gh(
-          `/user/repos?affiliation=owner&visibility=all&per_page=100&sort=pushed&page=${page}`
+          `/user/repos?affiliation=owner,collaborator,organization_member&visibility=all&per_page=100&sort=pushed&page=${page}`
         );
       } catch {
         useAuthEndpoint = false;
@@ -147,7 +223,7 @@ async function fetchAllRepos() {
         continue;
       }
     } else {
-      batch = await gh(`/users/${USERNAME}/repos?per_page=100&sort=pushed&page=${page}`);
+      batch = await gh(`/users/${USERNAME}/repos?type=all&per_page=100&sort=pushed&page=${page}`);
     }
 
     if (!Array.isArray(batch) || batch.length === 0) break;
@@ -155,7 +231,14 @@ async function fetchAllRepos() {
     if (batch.length < 100) break;
   }
 
-  return all;
+  // Deduplicate by full_name
+  const seen = new Set();
+  return all.filter((r) => {
+    const key = (r.full_name || r.name || "").toLowerCase();
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function countDirLines(dir) {
@@ -439,9 +522,10 @@ function fmtNum(n) {
 }
 
 async function main() {
-  const [user, ownRepos] = await Promise.all([
+  const [user, ownRepos, prStats] = await Promise.all([
     gh(`/users/${USERNAME}`),
     fetchAllRepos(),
+    fetchPrAndIssueStats(),
   ]);
 
   const knownEmails = await fetchUserEmails(user);
@@ -452,7 +536,9 @@ async function main() {
 
   const publicRepos = ownRepos.filter((r) => !r.private);
   const privateRepos = ownRepos.filter((r) => r.private);
-  const totalStars = publicRepos.reduce((sum, r) => sum + (r.stargazers_count || 0), 0);
+  const forkedRepos = ownRepos.filter((r) => r.fork);
+  const totalStars = ownRepos.reduce((sum, r) => sum + (r.stargazers_count || 0), 0);
+  const forksReceived = ownRepos.reduce((sum, r) => sum + (r.forks_count || 0), 0);
 
   const workRoot = mkdtempSync(join(tmpdir(), "aboveproof-loc-"));
   let publicLines = 0;
@@ -465,8 +551,12 @@ async function main() {
       analyzeRepo(repo, workRoot, knownNames, knownEmails)
     );
     for (let i = 0; i < ownRepos.length; i++) {
-      if (ownRepos[i].private) privateLines += results[i].lines;
-      else publicLines += results[i].lines;
+      // Count LOC on non-fork repos so upstream fork code doesn't skew your own line count,
+      // while still counting every commit & branch you authored on forks and private repos.
+      if (!ownRepos[i].fork) {
+        if (ownRepos[i].private) privateLines += results[i].lines;
+        else publicLines += results[i].lines;
+      }
       totalBranches += results[i].branches;
       for (const c of results[i].commits) {
         if (!seenCommits.has(c.sha)) {
@@ -482,22 +572,45 @@ async function main() {
   const commitDates = [...seenCommits.values()];
   const totalCommits = seenCommits.size;
 
-  const latestPublicRepo = publicRepos.find(
+  const nonProfileRepos = ownRepos.filter(
     (r) => r.name.toLowerCase() !== USERNAME.toLowerCase()
   );
+  const latestAnyRepo = nonProfileRepos[0] || null;
+  const latestPushLabel = latestAnyRepo
+    ? latestAnyRepo.private
+      ? `private repo (${latestAnyRepo.language || "misc"})`
+      : `${latestAnyRepo.name}${latestAnyRepo.fork ? " [fork]" : ""} (${latestAnyRepo.language || "misc"})`
+    : null;
 
-  const reposSummary =
-    privateRepos.length > 0
-      ? `${ownRepos.length} total (${publicRepos.length} public, ${privateRepos.length} private) · ${totalBranches} branches`
-      : `${publicRepos.length} public · ${totalBranches} branches`;
+  const repoParts = [`${publicRepos.length} public`];
+  if (privateRepos.length > 0) repoParts.push(`${privateRepos.length} private`);
+  if (forkedRepos.length > 0) repoParts.push(`${forkedRepos.length} forks`);
+  const reposSummary = `${ownRepos.length} total (${repoParts.join(", ")}) · ${totalBranches} branches`;
 
   const locSummary =
     privateLines > 0
       ? `${fmtNum(totalLines)} (${fmtNum(publicLines)} public, ${fmtNum(privateLines)} private)`
       : `${fmtNum(totalLines)}`;
 
+  const prParts = [];
+  if (prStats.prsMerged > 0) prParts.push(`${fmtNum(prStats.prsMerged)} merged`);
+  if (prStats.prsOpen > 0) prParts.push(`${fmtNum(prStats.prsOpen)} open`);
+  const prSummary =
+    `${fmtNum(prStats.prsTotal)} total` +
+    (prParts.length ? ` (${prParts.join(", ")})` : "") +
+    (prStats.issuesTotal > 0 ? ` · ${fmtNum(prStats.issuesTotal)} issues` : "") +
+    (prStats.reviewsTotal > 0 ? ` · ${fmtNum(prStats.reviewsTotal)} reviews` : "");
+
   const streakInfo = computeStreaksAndSparkline(commitDates);
   const peakHours = computePeakHours(commitDates);
+  const updatedStr = new Intl.DateTimeFormat("en-US", {
+    timeZone: TIMEZONE,
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZoneName: "short",
+  }).format(new Date());
 
   const lines = [
     "```text",
@@ -506,13 +619,13 @@ async function main() {
     `  repos          ${reposSummary}`,
     `  lines of code  ${locSummary}`,
     `  commits        ${fmtNum(totalCommits)} total · ${fmtNum(streakInfo.total30)} in last 30d`,
-    `  activity       ${totalStars} stars  ·  ${user.followers} followers`,
+    `  pull requests  ${prSummary}`,
+    `  activity       ${totalStars} stars · ${forksReceived} forks · ${user.followers} followers`,
     `  streak         ${streakInfo.current} ${streakInfo.current === 1 ? "day" : "days"} (longest: ${streakInfo.longest} days)`,
     `  last 30 days   ${streakInfo.sparkline}  (${streakInfo.total30})`,
     ...(peakHours ? [`  peak hours     ${peakHours}`] : []),
-    ...(latestPublicRepo
-      ? [`  latest push    ${latestPublicRepo.name} (${latestPublicRepo.language || "misc"})`]
-      : []),
+    ...(latestPushLabel ? [`  latest push    ${latestPushLabel}`] : []),
+    `  updated        ${updatedStr}`,
     "```",
   ];
 
